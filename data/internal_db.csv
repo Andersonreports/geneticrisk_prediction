@@ -1,0 +1,8 @@
+# SYNTHETIC EXAMPLE ROWS - replace with your own cohort. Columns: terms are keys from georisk/kb.py separated by ';'
+case_id,gene,phenotypes,mri_findings
+SYN-001,PAFAH1B1,seizures;global_delay;hypotonia,lissencephaly;lis_posterior
+SYN-002,PAFAH1B1,seizures;microcephaly;feeding_difficulty,lissencephaly;lis_posterior
+SYN-003,TUBA1A,seizures;microcephaly;global_delay,lissencephaly;bg_dysmorphism;cerebellar_hypoplasia
+SYN-004,TSC2,seizures;skin_lesions;global_delay,tubers;sen
+SYN-005,PLP1,nystagmus;hypotonia;global_delay,hypomyelination
+SYN-006,SURF1,hypotonia;regression;lactic_acidosis,bg_brainstem_t2

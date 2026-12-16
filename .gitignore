@@ -1,0 +1,22 @@
+# Downloaded reference data (large; rebuild with the fetch/build scripts)
+data/*
+!data/internal_db.csv
+
+# Possible patient / lab material - never commit
+*.jpg
+*.jpeg
+*.png
+*.dcm
+*.nii
+*.nii.gz
+GEN_NTC_*.html
+*.pdf
+
+# Python / secrets
+__pycache__/
+*.pyc
+.env
+*.log
+vcfqc.tsv
+*.vcf
+*.vcf.gz

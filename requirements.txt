@@ -1,0 +1,4 @@
+pypdf
+rapidocr-onnxruntime
+pillow
+anthropic

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from app import DEFAULT_DB, render
+from app import DEFAULT_DB, render, report_files
 from georisk import InternalDB, load_kb, predict
 from georisk.files import NoTextImage, UploadError, extract_text
 from georisk.vision import VisionError, describe_scan
@@ -99,9 +99,10 @@ def analyze(history, mri_text, report_file, scan_image, consent):
             if add:
                 mri_text = (mri_text + "\n\n" + add).strip()
     if not (history or mri_text):
-        return mri_text, "".join(notes) + "<p class=w>Enter a clinical history or MRI findings as text - a picture alone cannot be used for prediction.</p>"
+        return mri_text, "".join(notes) + "<p class=w>Enter a clinical history or MRI findings as text - a picture alone cannot be used for prediction.</p>", None
     res = predict(history, mri_text, internal=DB, genes=GENES)
-    return mri_text, "".join(notes) + render(res)
+    body = render(res)
+    return mri_text, "".join(notes) + body, report_files(res, history, mri_text, body)
 
 
 with gr.Blocks(title="Genetic Risk Predictor") as demo:
@@ -119,8 +120,10 @@ with gr.Blocks(title="Genetic Risk Predictor") as demo:
                           info="The image leaves this computer and goes to Anthropic. I confirm it has no patient name, ID or date. "
                                "Needs ANTHROPIC_API_KEY. Report text is never sent.")
     go = gr.Button("Predict genetic risk", variant="primary")
+    files = gr.File(label="Download this result (HTML report, text, JSON) - contains patient-derived information; "
+                          "open the HTML and use Print > Save as PDF for a PDF", file_count="multiple", interactive=False)
     out = gr.HTML()
-    go.click(analyze, [history, mri_text, report_file, scan_image, consent], [mri_text, out])
+    go.click(analyze, [history, mri_text, report_file, scan_image, consent], [mri_text, out, files])
 
 
 if __name__ == "__main__":

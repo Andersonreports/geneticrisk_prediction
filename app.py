@@ -86,6 +86,50 @@ def render(res):
     return "".join(o)
 
 
+REPORT_CSS = ("body{font:14px system-ui;max-width:900px;margin:2em auto;padding:0 1em;color:#1a2433}h1{color:#0b9384}"
+              ".g{border:1px solid #cfe3df;border-left:5px solid #0b9384;border-radius:6px;padding:10px 14px;margin:10px 0;"
+              "background:#f3faf8;break-inside:avoid}.tag{background:#f59e0b;color:#fff;border-radius:10px;padding:1px 8px;font-size:12px}"
+              ".w{color:#b45309}small{color:#667}a{color:#0b6b8f}")
+
+
+def report_html(res, history="", mri="", body=None):
+    """A self-contained report (images embedded) that can be saved, emailed or printed to PDF."""
+    import datetime
+    body = body if body is not None else render(res)
+    inp = (f"<h2>Input</h2><p><b>Clinical history:</b> {html.escape(history) or 'none'}</p>"
+           f"<p><b>MRI report / findings:</b> {html.escape(mri) or 'none'}</p>")
+    return (f"<!doctype html><meta charset=utf-8><title>Genetic risk report</title><style>{REPORT_CSS}</style>"
+            f"<h1>Genetic risk report</h1><p><small>Generated {datetime.datetime.now():%Y-%m-%d %H:%M}. "
+            f"<b>Contains patient-derived information - store and share it as patient data.</b></small></p>{inp}{body}")
+
+
+def report_files(res, history="", mri="", body=None) -> list:
+    """Write the HTML report, a plain-text copy and the raw JSON to a temp folder; return the paths."""
+    import datetime
+    import tempfile
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    d = Path(tempfile.mkdtemp(prefix="georisk_"))
+    out = []
+    for name, text in ((f"georisk_report_{stamp}.html", report_html(res, history, mri, body)),
+                       (f"georisk_report_{stamp}.txt", format_report(res)),
+                       (f"georisk_result_{stamp}.json", json.dumps(res, indent=1, default=str))):
+        (d / name).write_text(text, encoding="utf-8")
+        out.append(str(d / name))
+    return out
+
+
+def download_bar(res, history="", mri="", body=None) -> str:
+    """Download links that carry the files inside the page itself (no server storage)."""
+    def link(label, name, mime, text):
+        return (f"<a download='{name}' href='data:{mime};charset=utf-8;base64,{base64.b64encode(text.encode()).decode()}' "
+                f"style='background:#0b9384;color:#fff;padding:6px 12px;border-radius:5px;text-decoration:none;margin-right:6px'>{label}</a>")
+    return ("<p>" + link("Download report (HTML)", "georisk_report.html", "text/html", report_html(res, history, mri, body))
+            + link("Text", "georisk_report.txt", "text/plain", format_report(res))
+            + link("JSON", "georisk_result.json", "application/json", json.dumps(res, indent=1, default=str))
+            + "<br><small>The files contain patient-derived information - store and share them as patient data. "
+              "Open the HTML file in a browser and use Print &rarr; Save as PDF for a PDF.</small></p>")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--history", default="")
@@ -95,6 +139,7 @@ def main():
     ap.add_argument("--internal-db", default=str(DEFAULT_DB))
     ap.add_argument("--kb", help="extra genes JSON to extend the seed KB")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--out", help="save the result to a file: .html (report), .json or .txt")
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=8765)
     a = ap.parse_args()
@@ -152,7 +197,8 @@ def main():
                 if not (h.strip() or m.strip()):
                     return self._send(PAGE % dict(h="", m="", out=note + "<p class=w>Enter a clinical history or MRI findings as text - the picture alone cannot be used for prediction.</p>"))
                 res = predict(h, m, internal=db, genes=genes)
-                self._send(PAGE % dict(h=html.escape(h), m=html.escape(m), out=note + render(res)))
+                body = render(res)
+                self._send(PAGE % dict(h=html.escape(h), m=html.escape(m), out=download_bar(res, h, m, body) + note + body))
 
             def log_message(self, *x):
                 pass
@@ -166,6 +212,11 @@ def main():
         sys.exit("Provide --history and/or --mri (or --serve).")
     res = predict(h, m, internal=db, genes=genes)
     print(json.dumps(res, indent=2) if a.json else format_report(res))
+    if a.out:
+        ext = a.out.lower().rsplit(".", 1)[-1]
+        text = report_html(res, h, m) if ext in ("html", "htm") else json.dumps(res, indent=1, default=str) if ext == "json" else format_report(res)
+        Path(a.out).write_text(text, encoding="utf-8")
+        print(f"\nSaved to {a.out}")
 
 
 if __name__ == "__main__":

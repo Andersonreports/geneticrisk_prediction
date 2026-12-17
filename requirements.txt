@@ -2,3 +2,4 @@ pypdf
 rapidocr-onnxruntime
 pillow
 anthropic
+gradio

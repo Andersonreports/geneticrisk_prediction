@@ -151,6 +151,33 @@ def _to_hpo_ids(hpo, items) -> set:
     return out
 
 
+def mri_links(gene: str) -> dict:
+    """Search links (gene symbol only - no patient data) where example MRI images and descriptions can be found."""
+    from urllib.parse import quote
+    g = quote(gene, safe="")
+    return {
+        "PubMed (MRI)": f"https://pubmed.ncbi.nlm.nih.gov/?term={g}+AND+brain+AND+(MRI+OR+%22magnetic+resonance%22)",
+        "Radiopaedia": f"https://radiopaedia.org/search?q={g}&scope=all",
+        "Europe PMC open-access figures": f"https://europepmc.org/search?query={g}%20brain%20MRI%20OPEN_ACCESS%3Ay",
+        "GeneReviews": f"https://www.ncbi.nlm.nih.gov/books/?term={g}+MRI",
+        "Google Images": f"https://www.google.com/search?tbm=isch&q={g}+brain+MRI",
+    }
+
+
+_BRAIN_ROOTS = ("Abnormal brain morphology", "Abnormal cerebral white matter morphology",
+                "Abnormal cerebellum morphology", "Morphological central nervous system abnormality")
+
+
+def _hpo_mri_reference(hpo, sym: str, limit: int = 6) -> str:
+    """For genes with no curated MRI pattern: brain-structure findings that HPO annotates for the gene (rarest first)."""
+    if hpo is None:
+        return ""
+    roots = [r for r in (hpo.find_by_name(n) for n in _BRAIN_ROOTS) if r]
+    ts = [t for t in hpo.gene_terms.get(sym, ()) if any(r in hpo.anc[t] for r in roots)]
+    ts.sort(key=lambda t: -hpo.ic_of(t))
+    return "; ".join(hpo.names[t] for t in ts[:limit])
+
+
 def _ic_overlap(hpo, patient: set, pclosure, case_terms: set) -> float:
     if not patient or not case_terms:
         return 0.0
@@ -162,9 +189,57 @@ def _ic_overlap(hpo, patient: set, pclosure, case_terms: set) -> float:
     return 0.7 * sum(w(t) for t in pp if t in ccl) / dp + 0.3 * sum(w(t) for t in case_terms if t in pclosure) / dc
 
 
+# Measured accuracy of the ranking (benchmark.py --boosts all, 800 independent published patients, history terms only).
+# Level rule: lead = score of gene 1 minus score of gene 2. Higher: lead >= 0.05 and >= 6 findings; Low: lead < 0.02 or < 6 findings.
+RELIABILITY_N = 800
+RELIABILITY_STATS = {"Higher": (35.0, 55.3), "Moderate": (15.7, 47.9), "Low": (10.2, 34.3)}  # (% true gene ranked 1st, % in top 10)
+
+
+# Measured with benchmark vs Phen2Gene on 300 independent patients: share of cases in which OUR top-10 held the true gene,
+# by how many genes our top-10 and Phen2Gene's top-10 have in common.   (min overlap, % correct, cases)
+AGREEMENT_STATS = [(4, 72.3, 47), (2, 51.4, 72), (0, 29.8, 181)]
+
+
+def _second_opinion(rows: list, p2g: list) -> dict:
+    """Compare our ranked genes with Phen2Gene's list; tag each row with its Phen2Gene rank (if within its top 100)."""
+    prank = {g: i for i, (g, _) in enumerate(p2g, 1)}
+    for r in rows:
+        r["phen2gene_rank"] = prank.get(r["gene"])
+    ours10 = [r["gene"] for r in rows[:10]]
+    overlap = sum(1 for g in ours10 if prank.get(g, 999) <= 10)
+    pct, n = next((p, c) for lo, p, c in AGREEMENT_STATS if overlap >= lo)
+    text = (f"{overlap} of this tool's top-10 genes {'is' if overlap == 1 else 'are'} also in Phen2Gene's top 10. In testing ({sum(c for *_, c in AGREEMENT_STATS)} published patients), "
+            f"when the two lists shared {'4 or more' if overlap >= 4 else '2 to 3' if overlap >= 2 else '0 to 1'} genes, "
+            f"the true gene was in this tool's top 10 in about {pct:.0f}% of cases.")
+    return dict(available=True, tool="Phen2Gene", overlap=overlap, expected_top10_pct=pct, n_tested=n, text=text,
+                top=[g for g, _ in p2g[:10]])
+
+
+def _reliability(rows: list, n_find: int, mode: str, has_internal: bool) -> dict:
+    if n_find == 0 or not rows:
+        return dict(level="Not assessable", text="No findings were recognised, so no reliability can be given.", validated=False)
+    lead = rows[0]["score"] - (rows[1]["score"] if len(rows) > 1 else 0.0)
+    level = "Higher" if (lead >= 0.05 and n_find >= 6) else "Low" if (lead < 0.02 or n_find < 6) else "Moderate"
+    r1, r10 = RELIABILITY_STATS[level]
+    why = []
+    if n_find < 6:
+        why.append(f"only {n_find} finding(s) recognised")
+    if lead < 0.02:
+        why.append("the top genes score almost the same")
+    elif lead >= 0.05:
+        why.append("the top gene clearly leads")
+    validated = mode == "history" and not has_internal
+    text = (f"In testing on {RELIABILITY_N} published patients with a similar profile, the true gene was ranked 1st in about {r1:.0f}% "
+            f"and within the top 10 in about {r10:.0f}%." + (f" ({'; '.join(why)}.)" if why else ""))
+    if not validated:
+        text += " These figures come from history-only tests; with an MRI or the internal database the accuracy has not been measured."
+    return dict(level=level, rank1_pct=r1, top10_pct=r10, n_tested=RELIABILITY_N, lead=round(lead, 3),
+                n_findings=n_find, validated=validated, text=text)
+
+
 def predict(history: str = "", mri_report: str = "", mri_features: list[str] | None = None,
             internal: InternalDB | None = None, genes: dict | None = None, top: int = 10,
-            hpo_ids: list[str] | None = None, use_external: bool = True) -> dict:
+            hpo_ids: list[str] | None = None, use_external: bool = True, second_opinion: bool = True) -> dict:
     """hpo_ids: pre-coded HPO terms (e.g. from a phenopacket) used as-is; use_external=False skips the
     NeuroimaGene/gene-evidence/DBDB boosts (used by the benchmark to measure the core ranking)."""
     genes = genes or load_kb()
@@ -249,8 +324,7 @@ def predict(history: str = "", mri_report: str = "", mri_features: list[str] | N
             matched_phenotypes=[f"{hpo.names[t]} ({t})" for t in sorted(explained)] if hpo else
                                [kb.PHENOTYPES[k][0] for k in g["phenotypes"] if k in pheno] if g else [],
             matched_mri=[kb.MRI_FEATURES[k][0] for k in g["mri"] if k in mri] if g else [],
-            online_mri_reference=g["mri_summary"] if g else
-                "No curated MRI pattern yet for this gene - search Radiopaedia / PubMed for '%s MRI'." % sym,
+            online_mri_reference=g["mri_summary"] if g else "",  # filled below for the genes actually returned
             reference_sources=g["sources"] if g else ["HPO genes_to_phenotype", "Radiopaedia", "PubMed"],
             internal_case_ids=[c["case_id"] for c, _ in cases],
         ))
@@ -287,6 +361,12 @@ def predict(history: str = "", mri_report: str = "", mri_features: list[str] | N
     total = sum(r["score"] for r in rows) or 1
     for r in rows:
         r["relative_share"] = round(r["score"] / total, 3)
+        r["mri_links"] = mri_links(r["gene"])
+        if not r["online_mri_reference"]:
+            found = _hpo_mri_reference(hpo, r["gene"]) if top <= 1000 else ""
+            r["online_mri_reference"] = (
+                f"Brain / MRI findings reported for this gene (HPO annotations): {found}." if found else
+                f"No brain-structure findings are annotated for this gene in HPO - use the links below to search the literature.")
 
     top_score = rows[0]["score"] if rows else 0.0
     n_find = len(p_ids) if hpo else len(pheno) + len(mri)
@@ -310,6 +390,15 @@ def predict(history: str = "", mri_report: str = "", mri_features: list[str] | N
         warnings.append("No internal database loaded - risk uses online evidence only (internal anchor missing).")
     if mri_normal:
         warnings.append("MRI reported normal - many genetic disorders have normal MRI; this lowers but does not exclude risk.")
+    second = dict(available=False)
+    if second_opinion and use_external and hpo and p_ids and rows:
+        from . import phen2gene as _p2g
+        pr = _p2g.rank(sorted(p_ids))
+        if pr:
+            second = _second_opinion(rows, pr)
+    rel = _reliability(rows, n_find, mode, bool(internal.cases))
+    for r in rows:
+        r["confidence"] = rel["level"]  # a property of the whole ranking, measured in testing (see _reliability)
     plist = [dict(key=t, label=hpo.names[t], hpo=t) for t in sorted(h_ids)] if hpo else \
             [dict(key=k, label=kb.PHENOTYPES[k][0], hpo=kb.PHENOTYPES[k][1]) for k in sorted(pheno)]
     mlist = [dict(key=t, label=hpo.names[t]) for t in sorted(m_ids)] if hpo else \
@@ -317,7 +406,7 @@ def predict(history: str = "", mri_report: str = "", mri_features: list[str] | N
     return dict(
         mode=mode, phenotypes=plist, mri_features=mlist,
         hpo_version=hpo.version if hpo else "none",
-        genetic_risk_tier=tier, top_score=top_score, ranked_genes=rows, warnings=warnings,
+        genetic_risk_tier=tier, top_score=top_score, ranked_genes=rows, warnings=warnings, reliability=rel, second_opinion=second,
         disclaimer="Decision-support only. Score is a relative evidence-match, not a calibrated probability; "
                    "confirm with clinical genetic testing and specialist review.",
     )
@@ -328,10 +417,14 @@ def format_report(res: dict) -> str:
     L = [f"INPUT MODE: {res['mode']}", ""]
     L.append("Phenotypes (from history): " + (", ".join(f"{p['label']} {p['hpo']}".strip() for p in res["phenotypes"]) or "none"))
     L.append("MRI findings: " + (", ".join(m["label"] for m in res["mri_features"]) or "none"))
-    L += ["", f"GENETIC RISK: {res['genetic_risk_tier'].upper()}  (top evidence score {res['top_score']:.2f})", ""]
+    L += ["", f"GENETIC RISK: {res['genetic_risk_tier'].upper()}  (top evidence score {res['top_score']:.2f})",
+          f"RELIABILITY OF THIS RANKING: {res['reliability']['level']} - {res['reliability']['text']}"]
+    if res.get("second_opinion", {}).get("available"):
+        L.append("SECOND OPINION (Phen2Gene): " + res["second_opinion"]["text"])
+    L.append("")
     for i, r in enumerate(res["ranked_genes"], 1):
-        L.append(f"{i}. {r['gene']}  score {r['score']:.2f}  [{r['evidence']}]  confidence: {r['confidence']}")
-        L.append(f"   {r['disorder']} ({r['inheritance']})")
+        L.append(f"{i}. {r['gene']}  score {r['score']:.2f}  [{r['evidence']}]")
+        L.append(f"   {r['disorder']}" + (f" ({r['inheritance']})" if r["inheritance"] else ""))
         if r["matched_phenotypes"]:
             L.append("   HPO terms matched: " + "; ".join(r["matched_phenotypes"]))
         if r["matched_mri"]:

@@ -80,7 +80,11 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--min-terms", type=int, default=3)
     ap.add_argument("--all-systems", action="store_true")
-    ap.add_argument("--external", action="store_true")
+    ap.add_argument("--external", action="store_true", help="same as --boosts all")
+    ap.add_argument("--boosts", choices=["off", "nig", "gev", "all"], default=None,
+                    help="which evidence layers to switch on: nig = NeuroimaGene only, gev = Gene2Phenotype/GenCC only. "
+                         "Benchmark patients have no MRI report, so for NeuroimaGene the region match is run against the "
+                         "labels of the patient's own HPO terms (e.g. 'Hypoplasia of the corpus callosum') as a stand-in.")
     ap.add_argument("--include-leaky", action="store_true", help="also test patients whose paper HPO already used (optimistic)")
     ap.add_argument("--out", default=str(HERE / "data" / "benchmark" / "results.csv"))
     a = ap.parse_args()
@@ -100,13 +104,30 @@ def main():
     random.Random(a.seed).shuffle(rankable)
     sample = rankable[:a.n]
     genes, empty = load_kb(), InternalDB()  # empty internal DB: nothing synthetic leaks into the test
+    mode = a.boosts or ("all" if a.external else "off")
+    cur = {"text": ""}  # label text of the current patient's HPO terms, used as the NeuroimaGene region-match text
+    if mode != "off":
+        from georisk import engine
+        nig0, dbdb0, gev0 = engine.get_external()
+
+        class _Nig:  # runs the real NeuroimaGene lookup but matches regions against the patient's HPO labels
+            def for_gene(self, gene, mri_text="", limit=5):
+                return nig0.for_gene(gene, cur["text"], limit)
+
+        engine.get_external = lambda: (_Nig() if mode in ("nig", "all") and nig0 else None, None,
+                                       gev0 if mode in ("gev", "all") else None)
+    print(f"evidence layers: {mode}")
     ranks, rows, t0 = [], [], time.time()
     for k, c in enumerate(sample, 1):
-        res = predict(hpo_ids=c["terms"], internal=empty, genes=genes, top=100000, use_external=a.external)
+        cur["text"] = "; ".join(hpo.names[t] for t in c["terms"])
+        res = predict(hpo_ids=c["terms"], internal=empty, genes=genes, top=100000, use_external=(mode != "off"), second_opinion=False)
         order = [r["gene"] for r in res["ranked_genes"]]
         rank = order.index(c["gene"]) + 1 if c["gene"] in order else None
         ranks.append(rank)
-        rows.append(dict(id=c["id"], leaky=c["leaky"], true_gene=c["gene"], n_terms=len(c["terms"]), rank=rank or "", top_gene=order[0] if order else ""))
+        sc = [r["score"] for r in res["ranked_genes"]]
+        rows.append(dict(id=c["id"], leaky=c["leaky"], true_gene=c["gene"], n_terms=len(c["terms"]), rank=rank or "", top_gene=order[0] if order else "",
+                         top_score=sc[0] if sc else "", second_score=sc[1] if len(sc) > 1 else "",
+                         n_tied_top=sum(1 for s in sc if sc and s == sc[0])))
         if k % 50 == 0:
             print(f"  {k}/{len(sample)}  ({time.time() - t0:.0f}s)")
     n = len(ranks)

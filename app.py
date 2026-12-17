@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from georisk import InternalDB, format_report, load_kb, predict
+from georisk import InternalDB, format_report, load_kb, predict, refimages
 import base64
 from georisk.files import NoTextImage, UploadError, extract_text, parse_multipart
 from georisk.vision import VisionError, describe_scan
@@ -42,16 +42,33 @@ document.addEventListener("drop",e=>{if(e.dataTransfer.files.length){e.preventDe
 </script>"""
 
 
+REF_MRI_SITES = [
+    ("OpenNeuro (open brain-MRI datasets)", "https://openneuro.org/"),
+    ("IXI (healthy adult MRI)", "https://brain-development.org/ixi-dataset/"),
+    ("MedPix (NIH teaching cases)", "https://medpix.nlm.nih.gov/"),
+    ("Radiopaedia", "https://radiopaedia.org/"),
+    ("NITRC", "https://www.nitrc.org/"),
+]
+
+
 def render(res):
+    BUDGET = [3]  # at most 3 new findings are looked up online per page view; cached ones are free
     o = [f"<h2>Genetic risk: {res['genetic_risk_tier']} <small>(mode: {res['mode']}, top score {res['top_score']:.2f})</small></h2>",
+         f"<div class=g><b>Reliability of this ranking: {html.escape(res['reliability']['level'])}</b><br>{html.escape(res['reliability']['text'])}"
+         + (f"<br><b>Second opinion (Phen2Gene, run locally):</b> {html.escape(res['second_opinion']['text'])}" if res.get("second_opinion", {}).get("available") else "")
+         + "</div>",
          "<p><b>History terms:</b> " + (html.escape(", ".join(p["label"] for p in res["phenotypes"])) or "none") + "<br>"
          "<b>MRI findings:</b> " + (html.escape(", ".join(m["label"] for m in res["mri_features"])) or "none") + "</p>"]
     for i, r in enumerate(res["ranked_genes"], 1):
         e = html.escape
-        o.append(f"<div class=g><b>{i}. {e(r['gene'])}</b> - {e(r['disorder'])} ({e(r['inheritance'])}) "
-                 f"&nbsp;score <b>{r['score']:.2f}</b> <span class=tag>{e(r['evidence'])}</span> confidence: <b>{r['confidence']}</b><br>"
+        o.append(f"<div class=g><b>{i}. {e(r['gene'])}</b> - {e(r['disorder'])}{(' (' + e(r['inheritance']) + ')') if r['inheritance'] else ''} "
+                 f"&nbsp;score <b>{r['score']:.2f}</b> <span class=tag>{e(r['evidence'])}</span>"
+                 + (f" <span class=tag style='background:#2563eb'>Phen2Gene #{r['phen2gene_rank']}</span>" if r.get("phen2gene_rank") else "") + "<br>"
                  f"HPO terms matched: {e('; '.join(r['matched_phenotypes']) or '-')}<br>MRI match: {e('; '.join(r['matched_mri']) or '-')}<br>"
                  f"<i>Online MRI reference:</i> {e(r['online_mri_reference'])}<br>"
+                 + refimages.thumbs_html(refimages.images_for(" ".join(r["matched_mri"]) + " " + r["online_mri_reference"], 1, BUDGET))
+                 + "<i>Find MRI images / papers:</i> " + " &middot; ".join(
+                     f"<a href='{e(u)}' target=_blank rel='noopener noreferrer'>{e(n)}</a>" for n, u in r.get("mri_links", {}).items()) + "<br>"
                  + ("<i>NeuroimaGene:</i> " + e(f"{r['neuroimagene']['n']} imaging associations - " + "; ".join(
                      f"{a['nidp']} (z={a['z']})" for a in r['neuroimagene']['top'][:3])) + "<br>" if r.get("neuroimagene") else "")
                  + ("<i>Gene-disease evidence:</i> " + e("; ".join(f"{i['source']}: {i['disorder'][:50]} [{i['level']}]" for i in r["gene_evidence"]["items"][:3])) + "<br>" if r.get("gene_evidence") else "")
@@ -59,6 +76,12 @@ def render(res):
                  + f"<small>See: {e(', '.join(r['reference_sources']))}"
                  + (f" | Internal: {r['internal_cases']} case(s) {e(', '.join(r['internal_case_ids']))}" if r["internal_cases"] else "") + "</small></div>")
     o += [f"<p class=w>&#9888; {html.escape(w)}</p>" for w in res["warnings"]]
+    try:  # examples for the patient's own MRI findings (each gene card shows its own thumbnails above)
+        o.append(refimages.gallery_html(refimages.images_for(" ".join(m["label"] for m in res["mri_features"]), 3, BUDGET)))
+    except Exception:
+        pass
+    o.append("<p><small><b>Reference MRI collections</b> (not linked to genes; for comparing a scan with normal or published brains): "
+             + " &middot; ".join(f"<a href='{u}' target=_blank rel='noopener noreferrer'>{n}</a>" for n, u in REF_MRI_SITES) + "</small></p>")
     o.append(f"<p><small>{html.escape(res['disclaimer'])}</small></p>")
     return "".join(o)
 

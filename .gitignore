@@ -22,3 +22,4 @@ vcfqc.tsv
 *.vcf.gz
 !GeneticRisk_Tool_Guide.pdf
 .venv/
+*.xlsx

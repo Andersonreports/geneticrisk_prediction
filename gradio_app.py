@@ -18,6 +18,9 @@ import gradio as gr
 
 from app import DEFAULT_DB, render, report_files
 from georisk import InternalDB, load_kb, predict
+from georisk.engine import get_hpo
+from georisk.claude_terms import ClaudeTermsError, suggest_hpo, strip_identifiers
+from georisk.gene_check import check_genes, parse_genes, render_gene_check
 from georisk.files import NoTextImage, UploadError, extract_text
 from georisk.vision import VisionError, describe_scan
 
@@ -93,7 +96,7 @@ def _handle_upload(path, consent):
             return "", head + f"<small class=w>&#9888; {html.escape(str(ve))} The ranking uses only your typed text.</small></p>"
 
 
-def analyze(history, mri_text, report_file, scan_image, consent):
+def analyze(history, mri_text, report_file, scan_image, consent, check_text="", ai_terms=False):
     history, mri_text = (history or "").strip(), (mri_text or "").strip()
     notes = []
     for path in (report_file, scan_image):
@@ -104,8 +107,21 @@ def analyze(history, mri_text, report_file, scan_image, consent):
                 mri_text = (mri_text + "\n\n" + add).strip()
     if not (history or mri_text):
         return mri_text, "".join(notes) + "<p class=w>Enter a clinical history or MRI findings as text - a picture alone cannot be used for prediction.</p>", None
-    res = predict(history, mri_text, internal=DB, genes=GENES)
+    extra = None
+    if ai_terms and history:
+        try:
+            sug = suggest_hpo(history, get_hpo())
+            extra = [t["id"] for t in sug]
+            notes.append("<p><small><b>Extra terms suggested by Claude</b> (history text, identifiers stripped, was sent to the Anthropic API; "
+                         "each term was checked against the local HPO file). AI suggestions - review before relying on them: "
+                         + html.escape("; ".join(f"{t['label']} ({t['id']}) <- \"{t['finding']}\"" for t in sug)) + "</small></p>")
+        except ClaudeTermsError as ex:
+            notes.append(f"<p class=w>&#9888; {html.escape(str(ex))} Local term matching was used.</p>")
+    res = predict(history, mri_text, internal=DB, genes=GENES, hpo_ids=extra)
     body = render(res)
+    wanted = parse_genes(check_text)
+    if wanted:
+        body = render_gene_check(check_genes(history, mri_text, wanted, internal=DB, genes=GENES, hpo_ids=extra)) + body
     return mri_text, "".join(notes) + body, report_files(res, history, mri_text, body)
 
 
@@ -123,11 +139,16 @@ with gr.Blocks(title="Genetic Risk Predictor") as demo:
     consent = gr.Checkbox(label="Send a scan picture (an image with no report text) to the Claude API to draft findings",
                           info="The image leaves this computer and goes to Anthropic. I confirm it has no patient name, ID or date. "
                                "Needs ANTHROPIC_API_KEY. Report text is never sent.")
+    ai_terms = gr.Checkbox(label="Also ask Claude to map any clinical wording the tool does not recognise to HPO terms",
+                           info="Sends the clinical history text to Anthropic (names, dates and ID numbers are stripped first, but check it yourself). "
+                                "Off by default. Needs ANTHROPIC_API_KEY. Ranking still runs on this computer.")
+    check = gr.Textbox(label="Genes already reported for this patient (optional)", lines=2,
+                       info="Paste gene symbols (comma, space or new line separated). The result shows where each one ranks for this history and why.")
     go = gr.Button("Predict genetic risk", variant="primary")
     files = gr.File(label="Download this result (HTML report, text, JSON) - contains patient-derived information; "
                           "open the HTML and use Print > Save as PDF for a PDF", file_count="multiple", interactive=False)
     out = gr.HTML()
-    go.click(analyze, [history, mri_text, report_file, scan_image, consent], [mri_text, out, files])
+    go.click(analyze, [history, mri_text, report_file, scan_image, consent, check, ai_terms], [mri_text, out, files])
 
 
 if __name__ == "__main__":

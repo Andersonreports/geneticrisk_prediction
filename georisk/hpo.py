@@ -11,10 +11,47 @@ from collections import defaultdict
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent.parent / "data" / "hpo"
-NEG = re.compile(r"\b(no|not|without|denies|denied|absent|negative for|nil|ruled out)\b[^.;\n]{0,40}$", re.I)
+NEG = re.compile(r"\b(no|not|without|denies|denied|deny|negative for|nil|ruled out|family history of|h/o family)\b[^.;\n]{0,40}$", re.I)
 PHENO_ROOT = "HP:0000118"
 INHERITANCE_ROOT = "HP:0000005"
 TOKEN = re.compile(r"[a-z0-9]+")
+
+
+STOP = frozenset("of the a an and in with to at by on or for from is are was were".split())
+
+# Clinical shorthand / phrasings that are not HPO labels -> HPO term name (looked up at run time).
+_CENT = r"(?:below|under|less than|<|at|around)\s*(?:the\s*)?(?:2nd|3rd|5th|10th|2|3|5|10|second|third|fifth|tenth)\s*(?:st|nd|rd|th)?\s*(?:centile|percentile)"
+ALIASES = [
+    (r"\bpacc\b", "Partial agenesis of the corpus callosum"),
+    (r"\bacc\b", "Agenesis of the corpus callosum"),
+    (r"\bhcc\b", "Hypoplasia of the corpus callosum"),
+    (r"\bcorpus callosum[^.;\n]{0,40}" + _CENT, "Short corpus callosum"),
+    (r"\b(?:narrow|small|slit[- ]?like|thin)\s+(?:csp|cavum septi pellucidi|cavum septum pellucidum|cavum septi pellucid\w*)", "Abnormal septum pellucidum morphology"),
+    (r"\b(?:csp|cavum septi pellucidi)\b[^.;\n]{0,20}\b(?:narrow|small|slit)", "Abnormal septum pellucidum morphology"),
+    (r"\b(?:transcerebellar|cerebellar|tcd)\b[^.;\n]{0,30}" + _CENT, "Cerebellar hypoplasia"),
+    (r"\bdilat\w+ (?:of )?(?:the )?(?:lateral )?ventricles?\b|\bventricular dilat\w+", "Ventriculomegaly"),
+    (r"\biugr\b|\bfgr\b|growth restricted fetus", "Intrauterine growth retardation"),
+    (r"\bvsd\b", "Ventricular septal defect"),
+    (r"\basd\b", "Atrial septal defect"),
+    (r"\bcdh\b", "Congenital diaphragmatic hernia"),
+    (r"\bnt\b[^.;\n]{0,20}(?:increased|thickened|raised|>)|(?:increased|thickened|raised) (?:nt|nuchal translucency)", "Increased nuchal translucency"),
+    (r"\bechogenic (?:intracardiac|cardiac) foc\w+|\b(?:eif|icef)\b", "Echogenic intracardiac focus"),
+    (r"\bsingle umbilical artery\b|\bsua\b|\btwo[- ]vessel cord\b", "Single umbilical artery"),
+    (r"\bfebrile (?:fits|convulsions?)\b", "Febrile seizure (within the age range of 3 months to 6 years)"),
+    (r"\bfits\b|\bconvulsions?\b", "Seizure"),
+    (r"\bgdd\b", "Global developmental delay"),
+    (r"\bgtcs?\b|\bgeneral[iz]ed tonic[- ]clonic(?: seizures?)?|\btonic[- ]clonic seizures?", "Bilateral tonic-clonic seizure"),
+    (r"\btonic (?:posturing|stiffening|extension)\b", "Tonic seizure"),
+    (r"\b(?:vacant|blank) stare\b|\bstaring (?:spells?|episodes?)\b|\bstaring\b[^.;\n]{0,15}\bseizure", "Focal impaired awareness seizure"),
+    (r"\bcrying (?:spells?|episodes?|bouts?)\b|\bepisodic crying\b", "Emotional lability"),
+    (r"\bdsh\b|\bdeliberate self[- ]harm\b|\bself[- ]harm\w*|\bself[- ]injur\w+|\bself[- ]mutilat\w+", "Self-injurious behavior"),
+    (r"\b(?:hitting|hits|beating|assault\w*|physically aggressive|violent toward\w*|abus\w+)\b[^.;\n]{0,25}\b(?:family|members|others|parents|people|staff|caregivers?)\b|\bviolent behaviou?r\b", "Aggressive behavior"),
+    (r"\bsleep deprivation\b|\bsleeplessness\b|\bdecreased need for sleep\b|\breduced sleep\b|\bpoor sleep\b|\bdisturbed sleep\b", "Sleep disturbance"),
+    (r"\bpet\b[^.;\n]{0,40}\bhypometab\w+|\bhypometabolism\b", "Brain imaging abnormality"),
+    (r"\binterictal\b[^.;\n]{0,50}\bepileptiform\b", "Interictal epileptiform activity"),
+    (r"\bid\b(?=[^.;\n]{0,20}(?:mild|moderate|severe|profound))", "Intellectual disability"),
+]
+ALIAS_RX = [(re.compile(a, re.I), n) for a, n in ALIASES]
 
 
 def _stem(w: str) -> str:
@@ -49,7 +86,7 @@ class HPO:
         if not obo.exists() or not g2p.exists():
             raise FileNotFoundError("HPO data missing - run: python fetch_data.py")
         cache = DATA / "cache.pkl"
-        stamp = (obo.stat().st_mtime, g2p.stat().st_mtime)
+        stamp = (obo.stat().st_mtime, g2p.stat().st_mtime, "v2-related-syn")
         if cache.exists():
             try:
                 d = pickle.loads(cache.read_bytes())
@@ -70,7 +107,7 @@ class HPO:
             if line.startswith("data-version:"):
                 self.version = line.split(":", 1)[1].strip()
             if line == "[Term]":
-                cur = dict(id="", name="", syn=[], parents=[], alt=[], obs=False); terms.append(cur)
+                cur = dict(id="", name="", syn=[], rel=[], parents=[], alt=[], obs=False); terms.append(cur)
             elif line.startswith("["):
                 cur = None
             elif cur is not None:
@@ -83,6 +120,8 @@ class HPO:
                     m = syn.match(line)
                     if m and m.group(2) == "EXACT":
                         cur["syn"].append(m.group(1))
+                    elif m and m.group(2) == "RELATED":
+                        cur["rel"].append(m.group(1))
         self.alt = {}
         for t in terms:
             if t["obs"] or not t["id"].startswith("HP:"):
@@ -112,6 +151,17 @@ class HPO:
                     continue
                 self.index.setdefault(key, i)
                 self.max_len = max(self.max_len, len(key))
+        # related synonyms: lower priority, never override a name / exact synonym
+        self.rel_index = {}
+        for t in terms:
+            i = t["id"]
+            if i not in self.names or PHENO_ROOT not in self.anc[i]:
+                continue
+            for label in t["rel"]:
+                key = tuple(w for w, _ in _tokens(label))
+                if key and sum(len(w) for w in key) >= 6 and key not in self.index:
+                    self.rel_index.setdefault(key, i)
+                    self.max_len = max(self.max_len, len(key))
 
     def _parse_genes(self, g2p: Path, hpoa: Path):
         dnames = {}
@@ -146,23 +196,86 @@ class HPO:
         self.ic = {t: math.log(n / c) for t, c in df.items()}
 
     # ------------------------------------------------------------ text -> HPO
-    def extract(self, text: str) -> list[str]:
-        """Longest-match phrase lookup of HPO names/exact synonyms; skips negated mentions."""
-        toks, found, i = _tokens(text), [], 0
+    def _negated(self, text: str, start: int) -> bool:
+        before = re.split(r"[.;\n]| but | however ", text[max(0, start - 45):start])[-1]
+        return bool(NEG.search(before + " "))
+
+    def _build_unordered(self):
+        """Inverted index for word-order-free matching (built lazily, not pickled)."""
+        labs, inv = [], defaultdict(list)
+        for key, hid in list(self.index.items()) + list(getattr(self, "rel_index", {}).items()):
+            content = frozenset(w for w in key if w not in STOP)
+            if len(content) < 2:
+                continue
+            n = len(labs); labs.append((content, hid))
+            for w in content:
+                inv[w].append(n)
+        self._labs, self._inv = labs, inv
+
+    def extract(self, text: str, fuzzy: bool = True) -> list[str]:
+        """Find HPO terms in free text.
+
+        1. longest-match phrase lookup of HPO names + exact synonyms (then related synonyms)
+        2. clinical abbreviations / phrasings (ALIASES: pACC, narrow CSP, 'below the 5th centile' ...)
+        3. word-order-free match inside a clause ('left intracardiac echogenic focus' ->
+           'Echogenic intracardiac focus'); skipped when fuzzy=False. Negated mentions are skipped.
+        """
+        toks = _tokens(text)
+        found, used, i = [], set(), 0
+        rel = getattr(self, "rel_index", {})
+        low = text.lower()
+        # clinical phrasings first, so e.g. "tonic clonic seizures" is not split into "clonic seizure"
+        for rx, name in ALIAS_RX:
+            for m in rx.finditer(low):
+                hid = self.find_by_name(name)
+                if hid:
+                    if not self._negated(text, m.start()):
+                        found.append(hid)
+                    for k, (_, pos) in enumerate(toks):
+                        if m.start() <= pos < m.end():
+                            used.add(k)
         while i < len(toks):
             hit = None
-            for L in range(min(self.max_len, len(toks) - i), 0, -1):
-                key = tuple(w for w, _ in toks[i:i + L])
-                if key in self.index:
-                    hit = (L, self.index[key]); break
+            if i not in used:
+                for L in range(min(self.max_len, len(toks) - i), 0, -1):
+                    key = tuple(w for w, _ in toks[i:i + L])
+                    hid = self.index.get(key) or rel.get(key)
+                    if hid and not any(j in used for j in range(i, i + L)):
+                        hit = (L, hid); break
             if hit:
-                start = toks[i][1]
-                before = re.split(r"[.;\n]| but | however ", text[max(0, start - 45):start])[-1]
-                if not NEG.search(before + " "):
+                if not self._negated(text, toks[i][1]):
                     found.append(hit[1])
+                used.update(range(i, i + hit[0]))
                 i += hit[0]
             else:
                 i += 1
+        if fuzzy:
+            if not hasattr(self, "_labs"):
+                self._build_unordered()
+            clause, cl = [], 0
+            for k, (_, pos) in enumerate(toks):
+                if k and re.search(r"[.;\n]", text[toks[k - 1][1]:pos]):
+                    cl += 1
+                clause.append(cl)
+            for k in range(len(toks)):
+                if k in used:
+                    continue
+                win = {}
+                for j in range(k, min(k + 9, len(toks))):
+                    if clause[j] != clause[k]:
+                        break
+                    if j not in used:
+                        win.setdefault(toks[j][0], j)
+                cand = {n for w in win for n in self._inv.get(w, ())}
+                best = None
+                for n in cand:
+                    content, hid = self._labs[n]
+                    if content <= win.keys():
+                        pos = [win[w] for w in content]
+                        if max(pos) - min(pos) + 1 <= len(content) + 3 and (best is None or len(content) > best[0]):
+                            best = (len(content), hid, pos)
+                if best and not self._negated(text, toks[min(best[2])][1]):
+                    found.append(best[1]); used.update(best[2])
         return list(dict.fromkeys(found))
 
     def find_by_name(self, name: str) -> str | None:

@@ -34,6 +34,10 @@ CSS = """
 # Ctrl+V anywhere on the page (outside text boxes) drops a copied image into the image box.
 PASTE_JS = """
 <script>
+// Always use the light theme, whatever the OS/browser prefers
+if (new URLSearchParams(location.search).get("__theme") !== "light") {
+  var u = new URL(location.href); u.searchParams.set("__theme", "light"); location.replace(u.toString());
+}
 document.addEventListener("paste", function (e) {
   var t = e.target, tag = (t && t.tagName || "").toLowerCase();
   if (tag === "textarea" || (tag === "input" && t.type !== "file")) return;   // normal text paste
@@ -129,4 +133,4 @@ with gr.Blocks(title="Genetic Risk Predictor") as demo:
 if __name__ == "__main__":
     user, pw = os.environ.get("GEORISK_USER"), os.environ.get("GEORISK_PASS")
     demo.launch(server_name="127.0.0.1", server_port=int(os.environ.get("GEORISK_PORT", "7860")),
-                share=False, css=CSS, head=PASTE_JS, auth=(user, pw) if user and pw else None, inbrowser=False)
+                share=False, css=CSS, head=PASTE_JS, auth=(user, pw) if user and pw else None, inbrowser=os.environ.get("GEORISK_OPEN") == "1")

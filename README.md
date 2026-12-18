@@ -19,6 +19,7 @@ Other locations: set `GEORISK_PHEN2GENE` and `GEORISK_PHEN2GENE_PYTHON`. Without
 reach Phen2Gene, and it runs on your machine.
 
 ## Run
+One click: run `./start.sh` (or double-click `GeneticRisk.desktop`; on first use right-click it and choose "Allow Launching"). It sets up a `.venv` on first run, starts the Gradio UI and opens it in your browser.
 ```
 python app.py --serve         # web UI at http://127.0.0.1:8765
 python gradio_app.py          # alternative Gradio UI at http://127.0.0.1:7860 (set GEORISK_USER / GEORISK_PASS for a login)

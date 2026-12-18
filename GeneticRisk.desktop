@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Genetic Risk Predictor
+Comment=Start the Genetic Risk Predictor interface
+Exec=bash -c 'cd "$(dirname "%k")" && ./start.sh'
+Terminal=true
+Icon=applications-science
+Categories=Science;
